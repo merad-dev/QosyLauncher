@@ -1,0 +1,163 @@
+name: Build QosyLauncher
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # The repository may hold only this workflow and QosyLauncher-Source.zip
+      - name: Unpack source ZIP if needed
+        run: |
+          if [ ! -f packaging/build.py ]; then
+            unzip -q QosyLauncher-Source.zip -d "$RUNNER_TEMP/src"
+            rm -rf "$RUNNER_TEMP/src/QosyLauncher-Source/.github"
+            cp -a "$RUNNER_TEMP/src/QosyLauncher-Source/." .
+          fi
+
+      - name: Set version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(tr -d '[:space:]' < config/version.txt)"; fi
+          [[ "$V" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "Tag must look like v1.2.3"; exit 1; }
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Compile and test
+        run: python packaging/build.py
+
+      - name: Stage application with bundled Java 8
+        run: |
+          mkdir -p dist/stage
+          cp dist/QosyLauncher.jar resources/icons/qosylauncher.ico dist/stage/
+          python packaging/fetch_jre.py windows dist/stage/runtime/java
+          dist/stage/runtime/java/bin/java.exe -version
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe" -OutFile $exe
+          if ((Get-AuthenticodeSignature $exe).Status -ne 'Valid') { throw "Bad Inno Setup signature" }
+          Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/ALLUSERS' -Wait
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:APP_VERSION" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Test install and uninstall
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\QosyTest"
+          Start-Process dist\QosyLauncher-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/ALLUSERS',"/DIR=$dir" -Wait
+          foreach ($f in 'QosyLauncher.jar','runtime\java\bin\javaw.exe','unins000.exe') {
+            if (-not (Test-Path "$dir\$f")) { throw "Missing after install: $f" }
+          }
+          $p = Start-Process "$dir\runtime\java\bin\javaw.exe" -ArgumentList '-jar',"`"$dir\QosyLauncher.jar`"" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "Launcher exited early with $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QosyLauncher-Windows
+          path: dist/QosyLauncher-Setup.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unpack source ZIP if needed
+        run: |
+          if [ ! -f packaging/build.py ]; then
+            unzip -q QosyLauncher-Source.zip -d "$RUNNER_TEMP/src"
+            rm -rf "$RUNNER_TEMP/src/QosyLauncher-Source/.github"
+            cp -a "$RUNNER_TEMP/src/QosyLauncher-Source/." .
+          fi
+
+      - name: Set version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(tr -d '[:space:]' < config/version.txt)"; fi
+          [[ "$V" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "Tag must look like v1.2.3"; exit 1; }
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Compile and test
+        run: python3 packaging/build.py
+
+      - name: Build Debian package
+        run: |
+          mkdir -p dist/stage
+          cp dist/QosyLauncher.jar dist/stage/
+          python3 packaging/fetch_jre.py linux dist/stage/runtime/java
+          bash packaging/linux/build_deb.sh
+
+      - name: Test install, start and removal
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ./dist/QosyLauncher.deb
+          code=0
+          xvfb-run -a timeout 10 qosylauncher || code=$?
+          [ "$code" = 124 ] || { echo "Launcher exited early: $code"; exit 1; }
+          sudo apt-get remove -y -qq qosylauncher
+          test ! -e /usr/bin/qosylauncher
+
+      - name: Pack sources
+        run: python3 packaging/make_source_zip.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QosyLauncher-Linux
+          path: dist/QosyLauncher.deb
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QosyLauncher-Source
+          path: dist/QosyLauncher-Source.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "QosyLauncher $GITHUB_REF_NAME" --generate-notes \
+            out/QosyLauncher-Setup.exe out/QosyLauncher.deb out/QosyLauncher-Source.zip
