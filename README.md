@@ -1,0 +1,2 @@
+# QosyLauncher
+Simple Minecraft launcher 
