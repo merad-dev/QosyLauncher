@@ -24,7 +24,7 @@ jobs:
       - name: Unpack source ZIP if needed
         run: |
           if [ ! -f packaging/build.py ]; then
-            unzip -q QosyLauncher-Source.zip -d "$RUNNER_TEMP/src"
+            python -m zipfile -e QosyLauncher-Source.zip "$RUNNER_TEMP/src"
             rm -rf "$RUNNER_TEMP/src/QosyLauncher-Source/.github"
             cp -a "$RUNNER_TEMP/src/QosyLauncher-Source/." .
           fi
@@ -93,7 +93,7 @@ jobs:
       - name: Unpack source ZIP if needed
         run: |
           if [ ! -f packaging/build.py ]; then
-            unzip -q QosyLauncher-Source.zip -d "$RUNNER_TEMP/src"
+            python -m zipfile -e QosyLauncher-Source.zip "$RUNNER_TEMP/src"
             rm -rf "$RUNNER_TEMP/src/QosyLauncher-Source/.github"
             cp -a "$RUNNER_TEMP/src/QosyLauncher-Source/." .
           fi
